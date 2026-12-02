@@ -33,6 +33,7 @@ import sys
 import traceback
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Final
 
 from p2p.core.errors import ValidationFailed
@@ -188,25 +189,63 @@ def _health_response() -> tuple[dict[str, str], int]:
     unhealthy and `exit 3`s, so the deploy fails having recorded no reason anywhere.
 
     The unexpected case therefore gets a value of its own, `replay: "unavailable"`, a 500,
-    and one log line naming the exception *type*. The body carries no exception text:
-    `str(exc)` can repeat parsed input, which is the leak this project has fixed repeatedly.
-    The type name is schema-derived, so CloudWatch gets the "why" the 502 never gave it;
-    the traceback goes to stderr, where the body cannot reach it.
+    and one log line naming the exception *type* and the frame that raised it. Both are facts
+    about this code; the message is not, and neither the body nor the log carries it.
     """
     try:
         payload = health_payload()
     except Exception as failure:
-        _log({"level": "error", "event": "health_unavailable", "error": type(failure).__name__})
-        traceback.print_exc()
+        _log(
+            {
+                "level": "error",
+                "event": "health_unavailable",
+                "error": type(failure).__name__,
+                "where": _raised_at(failure),
+            }
+        )
         return {"status": "error", "version": _version_or_unknown(), "replay": "unavailable"}, 500
     return payload, 200 if payload["status"] == "ok" else 500
 
 
+def _raised_at(failure: BaseException) -> str:
+    """`file:line` of the frame that raised, which is as much as a log line may carry.
+
+    Not the formatted traceback and not the message. `AGENTS.md` says the logger is JSON
+    lines with fixed fields and never carries document text, and an unclassified exception's
+    message is the one piece of text here nobody has reviewed: a pydantic or sqlite3 message
+    quotes the value or the statement that caused it, so an invoice's contents can reach a
+    log by this route and no other. **stderr is not a safer place for it** -- CloudWatch
+    captures both streams and `traceback.print_exc()` is also not a JSON line -- which is
+    what an earlier version of this function got wrong.
+
+    `p2p.core.adapter.log_internal_failure` reached the same conclusion for tool failures and
+    records the same two fields. It is not reused here because `p2p/core/` is a wave-1 path
+    this slice does not own, and because its line is shaped for a tool call, not a request.
+    """
+    frames = traceback.extract_tb(failure.__traceback__)
+    if not frames:
+        return "unknown"
+    last = frames[-1]
+    return f"{Path(last.filename).name}:{last.lineno}"
+
+
 def _version_or_unknown() -> str:
-    """Inside the guard, not beside it: `reported_version` reads the environment too."""
+    """Inside the guard, not beside it: `reported_version` reads the environment too.
+
+    A label is not worth losing a body over, so this answers rather than raising -- but it
+    says so, because an exception swallowed in silence is how a health check starts lying.
+    """
     try:
         return reported_version()
-    except Exception:
+    except Exception as failure:
+        _log(
+            {
+                "level": "error",
+                "event": "version_unavailable",
+                "error": type(failure).__name__,
+                "where": _raised_at(failure),
+            }
+        )
         return "unknown"
 
 

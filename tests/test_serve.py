@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import threading
 from collections.abc import Iterator
@@ -140,10 +141,40 @@ def test_an_unexpected_failure_is_still_a_500_with_a_body(
     assert body["status"] == "error"
     assert body["replay"] == "unavailable", "an unexpected failure must be distinguishable"
     assert body["version"]
-    # The exception's text is a log line's business, never a response body's.
-    assert "secret-shaped" not in response.body.decode()
     # And it must not unready the function: `/` answers from process state alone.
     assert _get(base_url, "/").status == 200
+
+
+def test_an_unexpected_failure_leaks_its_message_to_neither_the_body_nor_the_logs(
+    base_url: str, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unclassified exception's message is text nobody reviewed, so it goes nowhere.
+
+    `AGENTS.md`: the logger is JSON lines with fixed fields and never carries document text.
+    stderr is not an exception to that -- CloudWatch captures both streams -- so a
+    `traceback.print_exc()` beside the structured line put the message straight back into
+    the deployed logs, which is what this asserts is no longer true.
+    """
+    secret = "invoice-shaped-text-nobody-reviewed"  # noqa: S105 - not a credential
+
+    def boom() -> None:
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr("p2p.demo.health.replay_round_trip", boom)
+    response = _get(base_url, "/api/health")
+    assert response.status == 500
+    captured = capfd.readouterr()
+    assert secret not in response.body.decode()
+    assert secret not in captured.out
+    assert secret not in captured.err, "the traceback is still reaching the logs"
+    # Every line, parsed: a multiline traceback among JSON lines fails here as well.
+    records = _log_lines(captured.out + captured.err)
+    reasons = [record for record in records if record["event"] == "health_unavailable"]
+    assert len(reasons) == 1, f"one unexpected failure, {len(reasons)} records: {records}"
+    assert reasons[0]["error"] == "RuntimeError"
+    # The frame is a fact about this code, and it is what makes the 500 diagnosable at all.
+    # A basename and a line, never a full path: the directory is this container's, not news.
+    assert re.fullmatch(r"[\w.-]+\.py:\d+", str(reasons[0]["where"])), reasons[0]["where"]
 
 
 def _log_lines(captured: str) -> list[dict[str, object]]:

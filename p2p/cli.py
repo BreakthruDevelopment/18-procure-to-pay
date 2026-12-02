@@ -11,6 +11,7 @@ from p2p.demo.command import add_parser as add_demo_parser
 from p2p.disputes.commands import add_parser as add_dispute_parser
 from p2p.extract.ingest import add_parser as add_ingest_parser
 from p2p.match.commands import add_parser as add_match_parser
+from p2p.serve.command import add_parser as add_serve_parser
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_dispute_parser(subparsers)
     add_ingest_parser(subparsers)
     add_match_parser(subparsers)
+    add_serve_parser(subparsers)
     return parser
 
 

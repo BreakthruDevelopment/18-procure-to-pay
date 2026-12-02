@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 from collections.abc import Iterator
 
@@ -184,6 +185,52 @@ def test_an_unsupported_method_logs_one_line_and_no_message_text(
     # The stdlib's message repeats the method it is refusing: parsed input, out of the logs.
     assert "Unsupported" not in captured.out
     assert "Unsupported" not in captured.err
+
+
+def _raw_exchange(authority: str, request: bytes) -> bytes:
+    """Send bytes that `http.client` would refuse to produce, and read until the close."""
+    host, _, port = authority.rpartition(":")
+    received = bytearray()
+    with socket.create_connection((host, int(port)), timeout=10) as sock:
+        sock.sendall(request)
+        while chunk := sock.recv(4096):
+            received += chunk
+    return bytes(received)
+
+
+@pytest.mark.parametrize(
+    ("request_line", "expected"),
+    [
+        (b"GARBAGE\r\n\r\n", 400),
+        (b"GET\r\n\r\n", 400),
+        (b"GET / HTTP/9.9\r\n\r\n", 505),
+    ],
+)
+def test_a_malformed_request_line_is_answered_and_logged_once(
+    base_url: str, capfd: pytest.CaptureFixture[str], request_line: bytes, expected: int
+) -> None:
+    """`parse_request` can `send_error` before `self.path` exists, and the logger runs inside
+    that `send_error`.
+
+    Reaching through `self.path` there raised `AttributeError` *from inside* the error
+    response: the client got nothing at all -- measured, zero bytes -- and the only record
+    was a socketserver traceback. The adapter only ever sends well-formed requests, which is
+    exactly why this would have sat here unnoticed until something else did not.
+
+    There is deliberately no status line asserted. A request line the parser rejects leaves
+    `request_version` at `HTTP/0.9`, and the stdlib omits the status line and headers for
+    that version, so the body *is* the whole response. That is correct, and a future reader
+    who "fixes" the missing `HTTP/1.1 400` is changing the stdlib, not this module.
+    """
+    received = _raw_exchange(base_url, request_line)
+    assert received, "the request was refused by dropping the connection, not by answering"
+    assert f"Error code: {expected}".encode() in received, received[:120]
+    records = _log_lines(capfd.readouterr().out)
+    assert len(records) == 1, f"one response, {len(records)} log lines: {records}"
+    assert records[0]["status"] == expected
+    # No path was ever parsed, and inventing one would be worse than recording its absence.
+    assert records[0]["path"] is None
+    assert records[0]["method"] is None
 
 
 def test_the_port_comes_from_the_environment() -> None:

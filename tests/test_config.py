@@ -6,6 +6,14 @@ The scan is AST-based, not textual: `config.py`'s own docstring says `os.environ
 `grep` for it would count prose as a read. The detector is itself tested below, on sources
 where the answer is known, because a scanner that finds nothing and a scanner that looks at
 nothing are the same green tick.
+
+**It is a tripwire for the spellings people actually write, not a proof.** It matches
+`os.environ`, `os.environb`, `os.getenv` and `from os import ...`; it does not see
+`import os as o`, `getattr(os, "environ")`, `from os import *`, `__import__("os")` or
+`posix.environ`, and it scans `p2p/` only, not `erp/` or `scripts/`. A reader who wants the
+guarantee rather than the tripwire has to read the two modules. What this catches is the
+ordinary case: someone adding a third reader the obvious way, and the docstring next door
+quietly becoming false again.
 """
 
 from __future__ import annotations

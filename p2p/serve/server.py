@@ -127,19 +127,24 @@ class Handler(BaseHTTPRequestHandler):
         `send_error` path logged twice: `send_error` calls `log_error` and then
         `send_response` calls `log_request`. The first of those two lines put the stdlib's
         message text in the `status` field -- and that text repeats parsed input (a POST
-        logs `Unsupported method (\'POST\')`), so it was not merely the wrong field.
+        logs `Unsupported method ('POST')`), so it was not merely the wrong field.
 
         `log_request` is the only hook handed a real status, which is why the line is built
         here now. `code` arrives as an `HTTPStatus`, an `int` subclass; the `"-"` default is
-        the stdlib\'s and reaches this only if something logs without a response.
+        the stdlib's and reaches this only if something logs without a response.
         """
         del size
+        # `parse_request` sets `command` to None and `path` not at all before it can
+        # `send_error` on a malformed request line, so neither attribute is safe to touch
+        # here. Reaching through them raised `AttributeError` *inside* `send_error`: the 400
+        # was never written, the connection dropped and the only record was a traceback.
+        requested = getattr(self, "path", None)
         _log(
             {
                 "level": "info",
                 "event": "request",
-                "method": self.command,
-                "path": self.path.split("?", 1)[0],
+                "method": getattr(self, "command", None),
+                "path": requested.split("?", 1)[0] if requested is not None else None,
                 "status": int(code) if isinstance(code, int) else None,
             }
         )
@@ -147,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_error(self, format: str, *args: object) -> None:
         """Nothing. `send_error` always pairs this with a `log_request` for the same response.
 
-        The format string here is the stdlib\'s `"code %d, message %s"`, whose message is
+        The format string here is the stdlib's `"code %d, message %s"`, whose message is
         built from the request it is refusing; there is no field of it worth keeping, and the
         status it reports is already on the line above. Overridden rather than inherited
         because the default writes an unstructured line to stderr.
@@ -175,7 +180,7 @@ def _log(record: Mapping[str, object]) -> None:
 def _health_response() -> tuple[dict[str, str], int]:
     """The health body and its status, with nothing left able to escape as an exception.
 
-    `health_payload` deliberately catches two trees -- this app\'s `P2PError` and app 17\'s
+    `health_payload` deliberately catches two trees -- this app's `P2PError` and app 17's
     `AgentContainerError` -- and reports them as `replay: failed` with a 500. Anything
     outside them (a bug here, a changed app 17 signature, an `OSError` from reading a
     fixture) used to escape `_respond`; the stdlib handler then closed the connection with

@@ -71,9 +71,13 @@ def test_the_adapter_is_copied_before_the_image_drops_privileges() -> None:
     assert adapter < user
 
 
-def _adapter_arch_expectations(stage: str) -> dict[str, int]:
-    """The `case` arms of the adapter's ELF check: `TARGETARCH` -> the `e_machine` it wants."""
-    return {arch: int(want) for arch, want in re.findall(r"(\w+)\)\s*want=(\d+)", stage)}
+def _adapter_arch_arms(stage: str) -> list[tuple[str, int]]:
+    """The `case` arms of the adapter's ELF check, in order: `TARGETARCH`, the `e_machine`.
+
+    A list rather than a mapping because a duplicated arm collapses silently into a dict,
+    and `case` applies the first match -- so the count is part of what is asserted.
+    """
+    return [(arch, int(want)) for arch, want in re.findall(r"(\w+)\)\s*want=(\d+)", stage)]
 
 
 def test_the_adapter_architecture_is_asserted_in_the_build() -> None:
@@ -83,22 +87,32 @@ def test_the_adapter_architecture_is_asserted_in_the_build() -> None:
     assert "e_machine" in stage, "no ELF architecture check on the copied adapter"
     # The *mapping*, not the presence of two numbers: `amd64) want=183` contains both of them
     # too, and that is the build this test exists to fail.
-    assert _adapter_arch_expectations(stage) == ELF_MACHINE, (
+    arms = _adapter_arch_arms(stage)
+    assert dict(arms) == ELF_MACHINE, (
         "the Dockerfile's `case` arms do not map amd64->62 and arm64->183"
     )
+    assert len(arms) == len(ELF_MACHINE), f"one arm per architecture, got {arms}"
     # And the check must read e_machine itself: two bytes at offset 18, not some other field.
     assert "-j18 -N2" in stage, "the check does not read e_machine's two bytes at offset 18"
+    # And `want` must be the thing `got` is compared against. Without this, a build that
+    # computes the right expectation and then tests `"$got" != "62"` -- or compares with `=`,
+    # failing only when the architecture is *right* -- satisfies every assertion above.
+    assert '[ "$got" != "$want" ]' in stage, "the ELF check does not compare got against want"
 
 
 def test_the_architecture_check_would_notice_a_swap() -> None:
     """Guard on the guard: the assertion above replaced one that passed with these swapped."""
     swapped = 'RUN case "$TARGETARCH" in amd64) want=183 ;; arm64) want=62 ;; esac'
-    assert _adapter_arch_expectations(swapped) == {"amd64": 183, "arm64": 62}
-    assert _adapter_arch_expectations(swapped) != ELF_MACHINE
+    assert dict(_adapter_arch_arms(swapped)) == {"amd64": 183, "arm64": 62}
+    assert dict(_adapter_arch_arms(swapped)) != ELF_MACHINE
     # A deleted arm, too: an arm64 build with no arm from which to take `want`.
-    assert _adapter_arch_expectations('RUN case "$T" in amd64) want=62 ;; esac') != ELF_MACHINE
+    assert dict(_adapter_arch_arms('RUN case "$T" in amd64) want=62 ;; esac')) != ELF_MACHINE
+    # A duplicated arm reads correctly as a mapping and is not the arm `case` applies.
+    shadowed = 'RUN case "$T" in amd64) want=62 ;; arm64) want=62 ;; arm64) want=183 ;; esac'
+    assert dict(_adapter_arch_arms(shadowed)) == ELF_MACHINE, "the dict hides the first arm"
+    assert len(_adapter_arch_arms(shadowed)) != len(ELF_MACHINE)
     # And the parser must actually find arms, or every comparison above is `{} != {...}`.
-    assert _adapter_arch_expectations("RUN true") == {}
+    assert _adapter_arch_arms("RUN true") == []
 
 
 def test_the_served_port_is_one_number_everywhere() -> None:

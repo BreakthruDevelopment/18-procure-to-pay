@@ -120,6 +120,72 @@ def test_a_failing_replay_is_a_500_but_leaves_the_app_ready(
     assert _get(base_url, "/").status == 200
 
 
+def test_an_unexpected_failure_is_still_a_500_with_a_body(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`health_payload` catches two trees. Anything else used to close the connection instead.
+
+    Behind the adapter a dropped connection is a bare 502: `deploy/aws.sh` fails the deploy on
+    it and records no reason, so the one failure nobody anticipated is the one that says least.
+    """
+
+    def boom() -> None:
+        raise RuntimeError("secret-shaped detail that must not reach the client")
+
+    monkeypatch.setattr("p2p.demo.health.replay_round_trip", boom)
+    response = _get(base_url, "/api/health")
+    assert response.status == 500
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["replay"] == "unavailable", "an unexpected failure must be distinguishable"
+    assert body["version"]
+    # The exception's text is a log line's business, never a response body's.
+    assert "secret-shaped" not in response.body.decode()
+    # And it must not unready the function: `/` answers from process state alone.
+    assert _get(base_url, "/").status == 200
+
+
+def _log_lines(captured: str) -> list[dict[str, object]]:
+    """Every non-blank line this server writes to stdout, parsed.
+
+    Nothing is filtered on the way: a line that does not parse is precisely the defect a
+    log-shape test exists to catch, so `json.loads` is allowed to raise on it.
+    """
+    lines = [line for line in captured.splitlines() if line.strip()]
+    return [json.loads(line) for line in lines]
+
+
+def test_a_request_logs_exactly_one_parseable_line(
+    base_url: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    assert _get(base_url, "/api/health?from=deploy").status == 200
+    records = _log_lines(capfd.readouterr().out)
+    assert len(records) == 1, f"one response, {len(records)} log lines: {records}"
+    record = records[0]
+    assert record["event"] == "request"
+    assert record["method"] == "GET"
+    assert record["path"] == "/api/health", "the query string belongs in neither log nor route"
+    assert record["status"] == 200
+    assert isinstance(record["status"], int), "the status field must hold a number"
+
+
+def test_an_unsupported_method_logs_one_line_and_no_message_text(
+    base_url: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """`send_error` calls `log_error` *and* `log_request`; this used to log twice, the first
+    line carrying the stdlib's `Unsupported method ('POST')` where the status belongs."""
+    response = _get(base_url, "/api/health", method="POST")
+    assert response.status == 501
+    captured = capfd.readouterr()
+    records = _log_lines(captured.out)
+    assert len(records) == 1, f"one response, {len(records)} log lines: {records}"
+    assert records[0]["status"] == 501
+    assert records[0]["method"] == "POST"
+    # The stdlib's message repeats the method it is refusing: parsed input, out of the logs.
+    assert "Unsupported" not in captured.out
+    assert "Unsupported" not in captured.err
+
+
 def test_the_port_comes_from_the_environment() -> None:
     assert configured_port({}) == DEFAULT_PORT
     assert configured_port({"PORT": "9123"}) == 9123

@@ -1,8 +1,16 @@
 """Environment configuration for the demo and the live Bedrock path.
 
-Every value is read once, here. Nothing else in this package reads `os.environ`, so
-what a run depends on is in one place. The Bedrock profile id is never a literal at
-a call site.
+Every value a *run* depends on is read once, here, so what it depends on is in one
+place. The Bedrock profile id is never a literal at a call site.
+
+There is one other reader in the package, named here rather than left to be found:
+`p2p.serve.server.configured_port` reads `PORT`. It stays there on purpose. `PORT` is
+the deployed server's own concern -- `30-apps-infra/stacks/aws/main.tf` sets
+`AWS_LWA_PORT` and no `PORT`, so the image's `ENV PORT=3000` is what it resolves -- and
+a malformed value there is a `ValidationFailed`. Reading it in `Config.from_env` would
+hand that failure to every command that loads a config, so an offline demo run that
+never listens would die of a port it ignores. `tests/test_config.py` asserts those two
+modules are the only readers, so this paragraph goes stale only with the suite red.
 
 The profile id has no default. The project records the model (Claude Sonnet 4.6),
 the region (us-east-2) and that the Global Anthropic inference profile is the route;

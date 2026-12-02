@@ -77,7 +77,13 @@ def health_payload(config: Config | None = None) -> dict[str, str]:
 
 
 def handler(event: Mapping[str, Any], context: object) -> dict[str, object]:
-    """AWS Lambda entry. The function *is* `/health`; the event is not interpreted."""
+    """A Lambda handler shape over the same payload. **Not the deployed entry point.**
+
+    `30-apps-infra/stacks/aws` runs this image behind the Lambda Web Adapter, so what Lambda
+    starts is the image's `CMD` -- `p2p serve` -- and the routing lives in `p2p.serve.server`.
+    This function stays because it is the smallest callable form of the payload and the tests
+    exercise it; nothing deploys it. The event is not interpreted.
+    """
     del event, context
     body = health_payload()
     status = 200 if body["status"] == "ok" else 500

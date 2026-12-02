@@ -20,7 +20,9 @@ Three paths, and each one exists because something in the fleet reads it:
 
 The last two are the same body function, not two implementations: a gate wired to a path that
 cannot report failure is worse than no gate, so neither is a stub that always returns 200.
-`health_payload` reports `status: error` with a 500 when the replay round-trip fails.
+`health_payload` reports `status: error` with a 500 when the replay round-trip fails, and
+`_health_response` turns anything it did not expect into the same shape with
+`replay: "unavailable"` rather than letting the connection drop.
 """
 
 from __future__ import annotations
@@ -28,8 +30,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import traceback
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Final
 
 from p2p.core.errors import ValidationFailed
@@ -104,8 +108,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", _READY_PAGE.encode(), body=body)
             return
         if path in HEALTH_PATHS:
-            payload = health_payload()
-            status = 200 if payload["status"] == "ok" else 500
+            payload, status = _health_response()
             self._send(status, "application/json", _json(payload), body=body)
             return
         self._send(404, "application/json", _json({"error": "not_found"}), body=body)
@@ -118,20 +121,132 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(payload)
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        """One JSON line per response, on stdout. Never the body, never a header.
+
+        This lived in `log_message`, which the stdlib calls from *two* places, so every
+        `send_error` path logged twice: `send_error` calls `log_error` and then
+        `send_response` calls `log_request`. The first of those two lines put the stdlib's
+        message text in the `status` field -- and that text repeats parsed input (a POST
+        logs `Unsupported method ('POST')`), so it was not merely the wrong field.
+
+        `log_request` is the only hook handed a real status, which is why the line is built
+        here now. `code` arrives as an `HTTPStatus`, an `int` subclass; the `"-"` default is
+        the stdlib's and reaches this only if something logs without a response.
+        """
+        del size
+        # `parse_request` sets `command` to None and `path` not at all before it can
+        # `send_error` on a malformed request line, so neither attribute is safe to touch
+        # here. Reaching through them raised `AttributeError` *inside* `send_error`: the 400
+        # was never written, the connection dropped and the only record was a traceback.
+        requested = getattr(self, "path", None)
+        _log(
+            {
+                "level": "info",
+                "event": "request",
+                "method": getattr(self, "command", None),
+                "path": requested.split("?", 1)[0] if requested is not None else None,
+                "status": int(code) if isinstance(code, int) else None,
+            }
+        )
+
+    def log_error(self, format: str, *args: object) -> None:
+        """Nothing. `send_error` always pairs this with a `log_request` for the same response.
+
+        The format string here is the stdlib's `"code %d, message %s"`, whose message is
+        built from the request it is refusing; there is no field of it worth keeping, and the
+        status it reports is already on the line above. Overridden rather than inherited
+        because the default writes an unstructured line to stderr.
+        """
+        del format, args
+
     def log_message(self, format: str, *args: object) -> None:
-        """One JSON line per request, on stdout. Never the body, never a header."""
-        record = {
-            "level": "info",
-            "event": "request",
-            "method": self.command,
-            "path": self.path.split("?", 1)[0],
-            "status": args[1] if len(args) > 1 else None,
-        }
-        print(json.dumps(record, separators=(",", ":")), flush=True)
+        """Nothing, and unreachable: both stdlib callers are overridden above.
+
+        Kept and silent so that a future stdlib path which logs through here cannot put an
+        unparseable line among the JSON ones -- in CloudWatch that is worse than no line.
+        """
+        del format, args
 
 
 def _json(payload: Mapping[str, str]) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode()
+
+
+def _log(record: Mapping[str, object]) -> None:
+    """One JSON line on stdout. Every line this process writes there must parse as JSON."""
+    print(json.dumps(record, separators=(",", ":")), flush=True)
+
+
+def _health_response() -> tuple[dict[str, str], int]:
+    """The health body and its status, with nothing left able to escape as an exception.
+
+    `health_payload` deliberately catches two trees -- this app's `P2PError` and app 17's
+    `AgentContainerError` -- and reports them as `replay: failed` with a 500. Anything
+    outside them (a bug here, a changed app 17 signature, an `OSError` from reading a
+    fixture) used to escape `_respond`; the stdlib handler then closed the connection with
+    nothing written, which behind the adapter is a bare 502. `deploy/aws.sh` counts that as
+    unhealthy and `exit 3`s, so the deploy fails having recorded no reason anywhere.
+
+    The unexpected case therefore gets a value of its own, `replay: "unavailable"`, a 500,
+    and one log line naming the exception *type* and the frame that raised it. Both are facts
+    about this code; the message is not, and neither the body nor the log carries it.
+    """
+    try:
+        payload = health_payload()
+    except Exception as failure:
+        _log(
+            {
+                "level": "error",
+                "event": "health_unavailable",
+                "error": type(failure).__name__,
+                "where": _raised_at(failure),
+            }
+        )
+        return {"status": "error", "version": _version_or_unknown(), "replay": "unavailable"}, 500
+    return payload, 200 if payload["status"] == "ok" else 500
+
+
+def _raised_at(failure: BaseException) -> str:
+    """`file:line` of the frame that raised, which is as much as a log line may carry.
+
+    Not the formatted traceback and not the message. `AGENTS.md` says the logger is JSON
+    lines with fixed fields and never carries document text, and an unclassified exception's
+    message is the one piece of text here nobody has reviewed: a pydantic or sqlite3 message
+    quotes the value or the statement that caused it, so an invoice's contents can reach a
+    log by this route and no other. **stderr is not a safer place for it** -- CloudWatch
+    captures both streams and `traceback.print_exc()` is also not a JSON line -- which is
+    what an earlier version of this function got wrong.
+
+    `p2p.core.adapter.log_internal_failure` reached the same conclusion for tool failures and
+    records the same two fields. It is not reused here because `p2p/core/` is a wave-1 path
+    this slice does not own, and because its line is shaped for a tool call, not a request.
+    """
+    frames = traceback.extract_tb(failure.__traceback__)
+    if not frames:
+        return "unknown"
+    last = frames[-1]
+    return f"{Path(last.filename).name}:{last.lineno}"
+
+
+def _version_or_unknown() -> str:
+    """Inside the guard, not beside it: `reported_version` reads the environment too.
+
+    A label is not worth losing a body over, so this answers rather than raising -- but it
+    says so, because an exception swallowed in silence is how a health check starts lying.
+    """
+    try:
+        return reported_version()
+    except Exception as failure:
+        _log(
+            {
+                "level": "error",
+                "event": "version_unavailable",
+                "error": type(failure).__name__,
+                "where": _raised_at(failure),
+            }
+        )
+        return "unknown"
 
 
 def build_server(port: int) -> ThreadingHTTPServer:
@@ -143,22 +258,18 @@ def serve(port: int | None = None) -> int:
     """Listen until the process is stopped. Returns an exit status for the CLI."""
     resolved = configured_port() if port is None else port
     httpd = build_server(resolved)
-    print(
-        json.dumps(
-            {
-                "level": "info",
-                "event": "listening",
-                "port": httpd.server_address[1],
-                "version": reported_version(),
-            },
-            separators=(",", ":"),
-        ),
-        flush=True,
+    _log(
+        {
+            "level": "info",
+            "event": "listening",
+            "port": httpd.server_address[1],
+            "version": reported_version(),
+        }
     )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print(json.dumps({"level": "info", "event": "stopping"}), flush=True)
+        _log({"level": "info", "event": "stopping"})
     finally:
         httpd.server_close()
     return 0

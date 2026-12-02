@@ -1,0 +1,159 @@
+# The one thing `publish.yml` cannot tell us, and the one thing the deploy depends on.
+#
+# `publish.yml`'s `imagetools inspect` runs in the job that has just authenticated with
+# `GITHUB_TOKEN`, so a **private** package inspects perfectly there. The deployer does not
+# have that token: `30-apps-infra/deploy/aws.sh` authenticates only to ECR and then runs
+# `crane copy --platform linux/arm64` (line 320) *before* `guarded_apply` (line 324), under
+# `set -euo pipefail`. A private or missing image therefore aborts the deploy **before the
+# apply**, and stalls every AWS app rather than just this one, with the error visible only in
+# that account's CloudWatch and Parameter Store.
+#
+# A new GHCR package is private until someone changes it by hand (`ai-dev-os/runbooks/daily.md`),
+# and nothing in CI noticed. So this job fetches the published manifest the way the deployer
+# does -- over the registry API, with an anonymous bearer token and no credentials of any kind --
+# and fails loudly, with the remedy in the error, when it cannot.
+#
+# It asks both questions of itself. The negative control runs first: if inspecting a tag that
+# cannot exist ever succeeds, the registry is answering everything and the real check below
+# proves nothing, so the job fails instead of reporting a green pull.
+name: Verify published image
+
+on:
+  workflow_run:
+    workflows: ["Publish image"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to verify, e.g. sha-444d9b2. Defaults to the commit that published."
+        required: false
+        type: string
+
+# No token is wanted. What actually makes the pull anonymous is the request itself -- an
+# `Authorization` header holding a token from `ghcr.io/token`, and nothing a runner can inject
+# into it -- so this line is the second lock rather than the first: it keeps a later edit from
+# handing this job a `packages: read` token it could then pass with, while the deployer, which
+# has no GHCR credential at all, still could not read the image.
+permissions: {}
+
+concurrency:
+  group: verify-image-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  anonymous-pull:
+    name: Anonymous pull
+    # A publish that failed has nothing to verify, and "verified" about it would be a lie.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      INPUT_TAG: ${{ inputs.tag }}
+      PUBLISHED_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Resolve the repository and tag
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY,,}"
+          if [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+          else
+            # `workflow_run` runs against the default branch, so `GITHUB_SHA` is not the commit
+            # that was published; the event carries that one.
+            sha="${PUBLISHED_SHA:-$GITHUB_SHA}"
+            tag="sha-${sha:0:7}"
+          fi
+          # A dispatch input is validated, not trusted: it reaches `$GITHUB_ENV`, where a
+          # newline would write an environment line of someone else's choosing for every step
+          # after this one. Only write-access accounts can dispatch, so this is a lock on a
+          # door inside the house -- which is the kind that turns a mistake into an error.
+          case "$tag" in
+            "" | *[!A-Za-z0-9._-]*)
+              echo "::error::tag '$tag' is not a plain tag: [A-Za-z0-9._-] only"
+              exit 1
+              ;;
+          esac
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "verifying ghcr.io/${repo}:${tag}"
+
+      # One step, one shell: `fetch` is called twice -- the control, then the real tag -- and a
+      # step boundary would mean two copies of the token dance, or a file to check out and source.
+      - name: Anonymous pull, negative control first
+        run: |
+          set -euo pipefail
+
+          # Exactly what `crane` does without credentials: an anonymous bearer token for a
+          # pull scope, then the manifest. No `docker login`, no `GITHUB_TOKEN`, no secrets --
+          # `permissions: {}` above means this job has none to leak into the request.
+          # One comma-joined `Accept`, as `crane` sends: four header lines leave which one a
+          # registry honours up to the registry, and a wrong choice there would read here as
+          # "private" and send someone to Package settings for nothing.
+          accept='application/vnd.oci.image.index.v1+json'
+          accept="${accept},application/vnd.docker.distribution.manifest.list.v2+json"
+          accept="${accept},application/vnd.oci.image.manifest.v1+json"
+          accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
+
+          fetch() { # $1 = tag or digest; prints the manifest, non-zero if the registry refuses
+            local token
+            # `|| return 1` because this runs inside `if`, where `set -e` is off: without it a
+            # dead token endpoint reaches the manifest request as an empty bearer and comes
+            # back as a refusal, which is a different fact with a different remedy.
+            token=$(curl -fsS --max-time 30 \
+              "https://ghcr.io/token?scope=repository:${REPO}:pull&service=ghcr.io" \
+              | jq -er '.token') || return 1
+            [ -n "$token" ] || return 1
+            curl -fsS --max-time 30 \
+              -H "Authorization: Bearer ${token}" \
+              -H "Accept: ${accept}" \
+              "https://ghcr.io/v2/${REPO}/manifests/$1"
+          }
+
+          # Can this check fail? If a tag that cannot exist is served, the registry is
+          # answering everything and the pull below would be green for no reason. This runs
+          # first so that a job which cannot fail never reports a pass.
+          if served=$(fetch "sha-0000000" 2>/dev/null); then
+            echo "::error::a tag that cannot exist was served, so this job proves nothing"
+            printf '%s' "$served" | head -c 400
+            exit 1
+          fi
+          echo "negative control: a nonexistent tag is refused, as it must be"
+
+          # Can it pass? Only if the real tag reads without credentials.
+          if ! manifest=$(fetch "${TAG}" 2>/tmp/pull.err); then
+            {
+              echo "::error::ghcr.io/${REPO}:${TAG} could not be read without credentials."
+              echo "If the package is private, make it public once -- the repository's"
+              echo "Packages -> package settings -> Change visibility -- then re-run this job."
+              echo "Until then the AWS deploy aborts at 'crane copy', before the apply, for"
+              echo "every app in apps.yaml and not only this one."
+            } >&2
+            sed -e 's/^/    /' /tmp/pull.err >&2 || true
+            exit 1
+          fi
+
+          # And carries the architecture Lambda runs. A single plain manifest has no
+          # `.manifests`, so this is empty rather than wrong -- and empty has to fail,
+          # because `crane copy --platform linux/arm64` needs the index to choose from.
+          if ! platforms=$(printf '%s' "$manifest" | jq -r '
+            [ .manifests[]?
+              | select(.platform.os != "unknown")
+              | "\(.platform.os)/\(.platform.architecture)" ]
+            | unique | join(" ")'); then
+            echo "::error::ghcr.io/${REPO}:${TAG} answered something that is not a manifest"
+            printf '%s' "$manifest" | head -c 400
+            exit 1
+          fi
+          echo "platforms: ${platforms:-<none>}"
+          case " ${platforms} " in
+            *" linux/arm64 "*) ;;
+            *)
+              echo "::error::no linux/arm64 manifest in ghcr.io/${REPO}:${TAG} (found: ${platforms:-none})"
+              exit 1
+              ;;
+          esac
+
+          echo "### Anonymous pull of \`ghcr.io/${REPO}:${TAG}\` OK -- ${platforms}" \
+            >> "$GITHUB_STEP_SUMMARY"

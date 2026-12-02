@@ -29,8 +29,11 @@ on:
         required: false
         type: string
 
-# No token is wanted. An anonymous pull is the whole subject, and a job that holds a
-# `packages: read` token could pass while the deployer still cannot read the image.
+# No token is wanted. What actually makes the pull anonymous is the request itself -- an
+# `Authorization` header holding a token from `ghcr.io/token`, and nothing a runner can inject
+# into it -- so this line is the second lock rather than the first: it keeps a later edit from
+# handing this job a `packages: read` token it could then pass with, while the deployer, which
+# has no GHCR credential at all, still could not read the image.
 permissions: {}
 
 concurrency:
@@ -62,12 +65,22 @@ jobs:
             sha="${PUBLISHED_SHA:-$GITHUB_SHA}"
             tag="sha-${sha:0:7}"
           fi
+          # A dispatch input is validated, not trusted: it reaches `$GITHUB_ENV`, where a
+          # newline would write an environment line of someone else's choosing for every step
+          # after this one. Only write-access accounts can dispatch, so this is a lock on a
+          # door inside the house -- which is the kind that turns a mistake into an error.
+          case "$tag" in
+            "" | *[!A-Za-z0-9._-]*)
+              echo "::error::tag '$tag' is not a plain tag: [A-Za-z0-9._-] only"
+              exit 1
+              ;;
+          esac
           echo "REPO=$repo" >> "$GITHUB_ENV"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "verifying ghcr.io/${repo}:${tag}"
 
-      # One step, one shell: the fetch is a function used three times, and a step boundary
-      # would mean three copies of the token dance or a file this job would have to check out.
+      # One step, one shell: `fetch` is called twice -- the control, then the real tag -- and a
+      # step boundary would mean two copies of the token dance, or a file to check out and source.
       - name: Anonymous pull, negative control first
         run: |
           set -euo pipefail
@@ -75,17 +88,26 @@ jobs:
           # Exactly what `crane` does without credentials: an anonymous bearer token for a
           # pull scope, then the manifest. No `docker login`, no `GITHUB_TOKEN`, no secrets --
           # `permissions: {}` above means this job has none to leak into the request.
+          # One comma-joined `Accept`, as `crane` sends: four header lines leave which one a
+          # registry honours up to the registry, and a wrong choice there would read here as
+          # "private" and send someone to Package settings for nothing.
+          accept='application/vnd.oci.image.index.v1+json'
+          accept="${accept},application/vnd.docker.distribution.manifest.list.v2+json"
+          accept="${accept},application/vnd.oci.image.manifest.v1+json"
+          accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
+
           fetch() { # $1 = tag or digest; prints the manifest, non-zero if the registry refuses
             local token
+            # `|| return 1` because this runs inside `if`, where `set -e` is off: without it a
+            # dead token endpoint reaches the manifest request as an empty bearer and comes
+            # back as a refusal, which is a different fact with a different remedy.
             token=$(curl -fsS --max-time 30 \
               "https://ghcr.io/token?scope=repository:${REPO}:pull&service=ghcr.io" \
-              | jq -r '.token')
+              | jq -er '.token') || return 1
+            [ -n "$token" ] || return 1
             curl -fsS --max-time 30 \
               -H "Authorization: Bearer ${token}" \
-              -H "Accept: application/vnd.oci.image.index.v1+json" \
-              -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
-              -H "Accept: application/vnd.oci.image.manifest.v1+json" \
-              -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+              -H "Accept: ${accept}" \
               "https://ghcr.io/v2/${REPO}/manifests/$1"
           }
 
@@ -115,11 +137,15 @@ jobs:
           # And carries the architecture Lambda runs. A single plain manifest has no
           # `.manifests`, so this is empty rather than wrong -- and empty has to fail,
           # because `crane copy --platform linux/arm64` needs the index to choose from.
-          platforms=$(printf '%s' "$manifest" | jq -r '
+          if ! platforms=$(printf '%s' "$manifest" | jq -r '
             [ .manifests[]?
               | select(.platform.os != "unknown")
               | "\(.platform.os)/\(.platform.architecture)" ]
-            | unique | join(" ")')
+            | unique | join(" ")'); then
+            echo "::error::ghcr.io/${REPO}:${TAG} answered something that is not a manifest"
+            printf '%s' "$manifest" | head -c 400
+            exit 1
+          fi
           echo "platforms: ${platforms:-<none>}"
           case " ${platforms} " in
             *" linux/arm64 "*) ;;

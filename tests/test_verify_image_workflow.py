@@ -61,6 +61,17 @@ def test_the_job_holds_no_credentials() -> None:
     assert "GITHUB_TOKEN" not in workflow, "the deployer has no GITHUB_TOKEN; neither has this"
 
 
+def test_a_dispatch_input_is_validated_before_it_reaches_the_environment() -> None:
+    """The tag a dispatch supplies lands in `$GITHUB_ENV` and in a URL.
+
+    A newline in it would write an environment line of someone else's choosing for every
+    later step. Only write-access accounts can dispatch, so this is a lock on an inside door
+    -- the kind that turns a mistake into an error instead of a surprise.
+    """
+    workflow = _workflow()
+    assert "*[!A-Za-z0-9._-]*)" in workflow, "the dispatch tag reaches $GITHUB_ENV unchecked"
+
+
 def test_the_check_asks_whether_it_can_fail() -> None:
     """The negative control, and the fact that it runs before the assertion it protects."""
     workflow = _workflow()

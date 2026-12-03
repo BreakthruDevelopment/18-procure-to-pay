@@ -96,3 +96,51 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Run the CLI in the image
         run: docker run --rm p2p:ci --version | grep -q "^p2p 0.1.0$"
+
+  lambda:
+    # The serving image is what the AWS deploy pulls, and `Container image` above only proves the
+    # CLI still answers `--version`. This job proves the thing Lambda actually needs: that the
+    # image, run with no arguments, comes up and serves the two paths the fleet reads.
+    name: Lambda image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the serving image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runner
+          push: false
+          load: true
+          tags: p2p-serve:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # Built for this runner (amd64) on purpose: what is under test here is the entry point, the
+      # CMD and the served paths, none of which differ by architecture. The adapter's architecture
+      # is asserted inside the Dockerfile, in whichever build produced it, because that is the only
+      # place the arm64 build can be checked without deploying.
+      - name: The adapter survived into the final stage, executable
+        run: |
+          docker run --rm --entrypoint /bin/sh p2p-serve:ci \
+            -c 'test -x /opt/extensions/lambda-adapter'
+      - name: The image serves / and /api/health with no arguments, on its own default port
+        run: |
+          docker run -d --name p2p-serve -p 3000:3000 -e APP_VERSION=sha-ci p2p-serve:ci
+          scripts/ci-probe.sh 3000 sha-ci
+      - if: always()
+        run: docker logs p2p-serve || true
+      - if: always()
+        run: docker rm -f p2p-serve || true
+      - name: PORT overrides the image default
+        # main.tf sets no PORT, so the image default is what serves in production -- but an image
+        # that ignored PORT would also pass the step above, and Azure, Cloud Run and Oracle all
+        # inject one. This fails if PORT is read at import time, hardcoded, or dropped.
+        run: |
+          docker run -d --name p2p-port -p 9123:9123 -e PORT=9123 -e APP_VERSION=sha-ci p2p-serve:ci
+          scripts/ci-probe.sh 9123 sha-ci
+      - if: always()
+        run: docker logs p2p-port || true
+      - if: always()
+        run: docker rm -f p2p-port || true

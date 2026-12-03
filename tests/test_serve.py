@@ -18,11 +18,13 @@ import json
 import re
 import socket
 import threading
+import traceback
 from collections.abc import Iterator
 
 import pytest
 
 from p2p.core.errors import ValidationFailed
+from p2p.serve import server
 from p2p.serve.server import DEFAULT_PORT, build_server, configured_port
 
 
@@ -158,7 +160,16 @@ def test_an_unexpected_failure_leaks_its_message_to_neither_the_body_nor_the_log
     secret = "invoice-shaped-text-nobody-reviewed"  # noqa: S105 - not a credential
 
     def boom() -> None:
-        raise RuntimeError(secret)
+        """Chained deliberately. `traceback.print_exc()` prints the *cause* as well, so a
+        chain is the shape a restored traceback would leak by, and the message that would
+        reach the logs is then one this test never mentions to the client at all. Raising a
+        plain `RuntimeError` left that case passing because the assertions below scan every
+        captured line, not because anything pinned the chain.
+        """
+        try:
+            raise ValueError(secret)
+        except ValueError as cause:
+            raise RuntimeError("the replay round-trip failed") from cause
 
     monkeypatch.setattr("p2p.demo.health.replay_round_trip", boom)
     response = _get(base_url, "/api/health")
@@ -175,6 +186,77 @@ def test_an_unexpected_failure_leaks_its_message_to_neither_the_body_nor_the_log
     # The frame is a fact about this code, and it is what makes the 500 diagnosable at all.
     # A basename and a line, never a full path: the directory is this container's, not news.
     assert re.fullmatch(r"[\w.-]+\.py:\d+", str(reasons[0]["where"])), reasons[0]["where"]
+
+
+def test_an_exception_escaping_the_handler_thread_logs_one_json_line(
+    base_url: str, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not every failure reaches `_health_response`. One past it must still be a JSON line.
+
+    A `BrokenPipeError` from `wfile.write` when the adapter hangs up mid-response, or `_log`
+    itself failing, escapes the handler *thread* and lands in `socketserver`'s
+    `handle_error`, whose default writes a multiline traceback to stderr -- captured by
+    CloudWatch like stdout, and unparseable among the lines this process promises.
+
+    Raising from `_respond` is the smallest way to reach that path: nothing has been written
+    to the socket yet, so the client sees the connection close, which is exactly the shape
+    the adapter turns into a 502 and the reason the log line is the only record there is.
+    """
+    secret = "invoice-shaped-text-nobody-reviewed"  # noqa: S105 - not a credential
+
+    def boom(self: object, *, body: bool) -> None:
+        del self, body
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr("p2p.serve.server.Handler._respond", boom)
+    # `http.client` reports the close as `RemoteDisconnected`, which is both of these.
+    with pytest.raises((http.client.HTTPException, OSError)):
+        _get(base_url, "/api/health")
+    captured = capfd.readouterr()
+    assert "Traceback" not in captured.err, "the stdlib's unstructured block is back"
+    assert secret not in captured.out
+    assert secret not in captured.err
+    # Every line, parsed: a traceback among the JSON lines fails here as well as above.
+    records = _log_lines(captured.out + captured.err)
+    escaped = [record for record in records if record["event"] == "handler_failed"]
+    assert len(escaped) == 1, f"one escaped exception, {len(escaped)} records: {records}"
+    assert escaped[0]["error"] == "RuntimeError"
+    assert re.fullmatch(r"[\w.-]+\.py:\d+", str(escaped[0]["where"])), escaped[0]["where"]
+
+
+def _raised(failure: Exception) -> BaseException:
+    """The same exception, having actually been raised: `__traceback__` is otherwise `None`."""
+    try:
+        raise failure
+    except Exception as raised:
+        return raised
+
+
+def test_the_frame_of_a_real_failure_is_a_basename_and_a_line() -> None:
+    """The companion to the two below: `unknown` for everything would also satisfy them."""
+    where = server._raised_at(_raised(RuntimeError("x")))
+    assert re.fullmatch(r"[\w.-]+\.py:\d+", where), where
+
+
+@pytest.mark.parametrize(
+    ("filename", "lineno"),
+    [("", 12), ("handler.py", None), ("", None)],
+)
+def test_a_frame_without_a_file_or_a_line_renders_as_unknown(
+    monkeypatch: pytest.MonkeyPatch, filename: str, lineno: int | None
+) -> None:
+    """`FrameSummary.lineno` is `int | None` and `filename` can be empty.
+
+    Neither is reachable from this module's call paths -- both need a synthesised traceback,
+    which is why this patches `extract_tb` rather than contriving a raise -- but `:12` and
+    `handler.py:None` would each read as a defect in the one field of the line whose job is
+    to be a fact about this code.
+    """
+    frame = traceback.FrameSummary(filename, lineno, "boom")
+    # The module under test does `import traceback`, so it looks the name up here at call
+    # time: this *is* the object it reads, and `monkeypatch` puts the real one back.
+    monkeypatch.setattr(traceback, "extract_tb", lambda _tb: [frame])
+    assert server._raised_at(_raised(RuntimeError("x"))) == "unknown"
 
 
 def _log_lines(captured: str) -> list[dict[str, object]]:

@@ -218,6 +218,8 @@ def _raised_at(failure: BaseException) -> str:
     captures both streams and `traceback.print_exc()` is also not a JSON line -- which is
     what an earlier version of this function got wrong.
 
+    A frame missing its file or its line renders as `unknown` rather than half-built.
+
     `p2p.core.adapter.log_internal_failure` reached the same conclusion for tool failures and
     records the same two fields. It is not reused here because `p2p/core/` is a wave-1 path
     this slice does not own, and because its line is shaped for a tool call, not a request.
@@ -226,6 +228,12 @@ def _raised_at(failure: BaseException) -> str:
     if not frames:
         return "unknown"
     last = frames[-1]
+    # `FrameSummary.lineno` is `int | None` and `filename` can be empty, which would render
+    # `handler.py:None` or `:12`. Neither is reachable from the call paths here -- both need a
+    # synthesised traceback -- but a field whose whole job is to be a fact about this code
+    # should not have a shape that reads like the bug it is reporting.
+    if not last.filename or last.lineno is None:
+        return "unknown"
     return f"{Path(last.filename).name}:{last.lineno}"
 
 
@@ -249,9 +257,43 @@ def _version_or_unknown() -> str:
         return "unknown"
 
 
-def build_server(port: int) -> ThreadingHTTPServer:
+class Server(ThreadingHTTPServer):
+    """`ThreadingHTTPServer`, with its one unstructured log line replaced.
+
+    An exception that escapes a handler *thread* rather than `_respond` -- a `BrokenPipeError`
+    from `wfile.write` when the adapter hangs up mid-response, or `_log` itself failing --
+    never reaches `_health_response`. It reaches `socketserver.BaseServer.handle_error`, whose
+    default writes a multiline traceback to stderr. CloudWatch captures stderr too, so that
+    block lands among the JSON lines this process promises (`AGENTS.md`: the logger is JSON
+    lines), and an unparseable block there is worse than a line.
+
+    The replacement carries the same two facts as every other failure line in this module, the
+    exception *type* and the frame that raised, and nothing built from the request. That is not
+    because the default leaks document text -- its text is errno text and the client address --
+    but because a reader of these logs should not have to tell one shape from another.
+    """
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        """Named by `socketserver`, which calls this from inside its own `except` block.
+
+        Hence `sys.exc_info()` rather than an argument: the exception is not passed in. The
+        two arguments are the socket and the peer, and neither is logged.
+        """
+        del request, client_address
+        failure = sys.exc_info()[1]
+        _log(
+            {
+                "level": "error",
+                "event": "handler_failed",
+                "error": type(failure).__name__ if failure is not None else "unknown",
+                "where": _raised_at(failure) if failure is not None else "unknown",
+            }
+        )
+
+
+def build_server(port: int) -> Server:
     """A server bound to `port`. Port 0 picks a free one, which is how the tests bind."""
-    return ThreadingHTTPServer((BIND_HOST, port), Handler)
+    return Server((BIND_HOST, port), Handler)
 
 
 def serve(port: int | None = None) -> int:

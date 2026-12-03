@@ -2,11 +2,9 @@
 
 > Accounts payable keys supplier invoices in by hand, matches them against a purchase order and a goods receipt, and argues with suppliers about the differences. This app is the first agent workflow on top of that back office: extract, match, stage, approve, and a supplier disputes desk.
 
-<!-- DRAFT: placeholders below are marked TODO(deploy). Fill them in after 30-apps-infra#97 (18.9) is live. -->
+**Live:** https://app18.breakthruventures.ai — `GET /health`, served on `/api/health` too, which is the path the platform health-checks · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
 
-**Live:** TODO(deploy): `https://app18.breakthruventures.ai/health` once 30-apps-infra#97 is applied and the live smoke passes. · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
-
-There is no web UI. The demo is the command line, and the live surface is one health endpoint.
+There is no web UI. The demo is the command line. The deployment serves a health check on `/health` and `/api/health`, and a one-paragraph ready page at `/`; every other path is a 404.
 
 ## What this app does
 
@@ -20,7 +18,7 @@ The system of record is a simulated ERP: a SQLite file built from [`erp/schema.s
 
 ## The AI feature
 
-Three model tasks, all through app 17's `ModelProvider`. No code here calls Bedrock directly. The live model is Claude Sonnet 4.6 in us-east-2 through the Global Anthropic inference profile. The profile id is configuration (`P2P_BEDROCK_PROFILE_ID`, read in [`Config.from_env`](p2p/demo/config.py#L41)), and `--live` refuses to start without it ([`live_model_reference`](p2p/demo/config.py#L54)).
+Three model tasks, all through app 17's `ModelProvider`. No code here calls Bedrock directly. The live model is Claude Sonnet 4.6 in us-east-2 through the Global Anthropic inference profile. The profile id is configuration (`P2P_BEDROCK_PROFILE_ID`, read in [`Config.from_env`](p2p/demo/config.py#L49)), and `--live` refuses to start without it ([`live_model_reference`](p2p/demo/config.py#L62)).
 
 | Task | Input cap | Output | Where |
 | --- | --- | --- | --- |
@@ -111,7 +109,7 @@ p2p dispute step ─> TriageLoop (Template Method) ─> closed action set
                          └─ State: open → investigating → credit_proposed → escalated → resolved
 ```
 
-All model calls go through app 17's `ModelProvider`: replay by default, Bedrock with `--live`. The Lambda image serves only [`GET /health`](p2p/demo/health.py#L79), which reports the version and a replay round-trip and opens no ERP connection.
+All model calls go through app 17's `ModelProvider`: replay by default, Bedrock with `--live`. The deployed entry point is a server, not a Lambda handler: the image carries the AWS Lambda Web Adapter as an extension and runs `p2p serve`, which [routes](p2p/serve/server.py#L91) the health paths to [`health_payload`](p2p/demo/health.py#L62) and the ready page to `/`. The health check reports the version and a replay round-trip, and opens no ERP connection.
 
 ## Security
 
@@ -126,7 +124,32 @@ Every accessor calls [`assert_can`](p2p/core/access.py#L168), and the company-co
 
 ## Deploy it yourself
 
-TODO(deploy): fill in from 30-apps-infra#97 (18.9) once it merges: the `apps.yaml` entry, the Lambda image, and the IAM policy the deploy uses. The container image is built from the [`Dockerfile`](Dockerfile). After a deploy, `scripts/smoke.sh --url https://app18.breakthruventures.ai --version sha-<commit>` checks that the expected build answered.
+It is already deployed. [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) in `30-apps-infra` carries one entry for this app:
+
+```yaml
+  - name: procure-to-pay
+    title: Procure-to-Pay
+    clouds: [aws]
+    image: ghcr.io/breakthrudevelopment/18-procure-to-pay
+    tag: sha-520b083
+    domain: app18.breakthruventures.ai
+    ai: demo
+```
+
+No AWS credential exists in GitHub, and nothing here pushes to AWS. A deployer Lambda *inside* the AWS account reads `main` of `30-apps-infra` every ten minutes, copies the image out of GHCR with `crane copy --platform linux/arm64`, and applies the stack. It refuses any plan that would destroy something unless that exact commit has been named in Parameter Store by hand.
+
+Two things follow from that, and both are checked here rather than discovered in CloudWatch:
+
+- **The image must be `linux/arm64`.** [`publish.yml`](.github/workflows/publish.yml) builds it from the [`Dockerfile`](Dockerfile) and pushes `sha-<short commit>`.
+- **The image must be readable with no credentials**, because the deployer has none. [`verify-image.yml`](.github/workflows/verify-image.yml) re-reads the pushed tag over the registry API with an anonymous token and `permissions: {}`. This is not belt-and-braces: a package left private inspects perfectly in the job that just pushed it, and then aborts the deploy at `crane copy` *before* the apply — for every AWS app in `apps.yaml`, not only this one. The job also asks whether it can fail at all: a tag that cannot exist must be refused first, or a registry answering everything would read as a green pull.
+
+After a deploy, this asserts that the expected build answered, rather than that something did:
+
+```bash
+scripts/smoke.sh --url https://app18.breakthruventures.ai --version sha-520b083
+```
+
+**That live smoke has not been run yet.** The sessions that built this app reach the internet through an egress proxy that refuses `app18.breakthruventures.ai`, so the deploy is verified as far as the published image and the `apps.yaml` entry, and no further. Until someone runs the command above from a network that can reach the host, treat the URL as deployed but unconfirmed.
 
 ## Develop
 
@@ -146,4 +169,4 @@ scripts/smoke.sh             # the replay demo, asserted; no network
 4. In `== review ==` and `== approve ==`, the change staged by `clerk@demo` is applied by the approver. Open [`assert_can`](p2p/core/access.py#L201). This proves the person who staged a change cannot apply it.
 5. In `== batch ==`: 12 documents, 9 `ok`, 1 `failed` and 2 `skipped` (already advanced earlier in the story), in one summary. Open [`run_batch`](p2p/batch/run.py#L79). This proves one bad file does not stop the run.
 6. In `== dispute ==` and `== escalation ==`: the desk reads the invoice, asks one clarifying question, reads the supplier, then proposes a credit, which is staged (`crd_000001`) and escalated because "the credit exceeds 2,500". Open [`escalation_chain`](p2p/disputes/escalate.py#L159). This proves escalation follows written criteria.
-7. TODO(deploy): open `https://app18.breakthruventures.ai/health` and show the version and `replay: ok`.
+7. Open `https://app18.breakthruventures.ai/health`: it reports a version and `replay: ok`, and opens no ERP connection. Run `scripts/smoke.sh --url https://app18.breakthruventures.ai --version sha-520b083` beside it. This proves the build on screen is the one whose code you just read — the smoke fails, rather than passes quietly, if a stale image is still serving.

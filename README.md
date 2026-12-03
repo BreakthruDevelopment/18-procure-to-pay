@@ -2,7 +2,7 @@
 
 > Accounts payable keys supplier invoices in by hand, matches them against a purchase order and a goods receipt, and argues with suppliers about the differences. This app is the first agent workflow on top of that back office: extract, match, stage, approve, and a supplier disputes desk.
 
-**Live:** https://app18.breakthruventures.ai — `GET /health`, served on `/api/health` too, which is the path the platform health-checks · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
+**Deployed** (live smoke pending): https://app18.breakthruventures.ai — `GET /health`, served on `/api/health` too, which is the path the platform health-checks · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
 
 There is no web UI. The demo is the command line. The deployment serves a health check on `/health` and `/api/health`, and a one-paragraph ready page at `/`; every other path is a 404.
 
@@ -124,7 +124,7 @@ Every accessor calls [`assert_can`](p2p/core/access.py#L168), and the company-co
 
 ## Deploy it yourself
 
-It is already deployed. [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) in `30-apps-infra` carries one entry for this app:
+It is queued for the AWS deployer. [`apps.yaml`](https://github.com/BreakthruDevelopment/30-apps-infra/blob/main/apps.yaml) in `30-apps-infra` carries one entry for this app:
 
 ```yaml
   - name: procure-to-pay

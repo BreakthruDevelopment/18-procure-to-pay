@@ -1,0 +1,173 @@
+# The one leg of the definition of done that nothing here could reach.
+#
+# `FACTORY.md` wants a live smoke after each deploy: proof that the deployed image, not a
+# previous one, answers at the app's domain. Every attempt so far has been made from an agent
+# session, and those sessions' egress proxy refuses `app18.breakthruventures.ai` outright
+# (HTTP 403, host not allowed) -- ten `000`s that say nothing about the app. App 20 is stuck on
+# exactly the same wall and its run log records the smoke as "never run". A GitHub runner has
+# no such proxy, so the check belongs here, where any harness -- or Michael, in one click --
+# can run it and get an answer about the live deployment.
+#
+# What it asserts, and why each part is load-bearing:
+#   * `/health` answers, `status` and `replay` are `ok`  -- the app is up and its replay
+#     round-trip still passes inside the Lambda.
+#   * the reported `version` equals the tag `30-apps-infra/apps.yaml` pins -- `stacks/aws`
+#     passes that tag as `APP_VERSION` (`main.tf:313`), so this is what turns "something
+#     answered" into "this exact build answered". Without it a deploy that silently kept
+#     serving the previous image passes the only live check app 18 has.
+#   * `/api/health` answers too -- that is the path the platform health-checks, and it is a
+#     separate route from `/health`; one can 404 while the other is green.
+#
+# The expected tag is read from `apps.yaml` rather than written here, because `apps.yaml` is
+# what the deployer acts on: re-pin the app and this check follows, with no second place to
+# remember. `scripts/pinned_tag.py` refuses every ambiguity instead of returning nothing --
+# a resolver that quietly produced no tag would degrade this into the version-blind check it
+# exists to replace, which is this project's recurring defect.
+#
+# It asks both questions of itself. A reachability step runs before the negative control, so
+# the control is never vacuous: knowing `/health` answers, a smoke run with a tag that cannot
+# be live *must* fail, and if it passes the version comparison is inert and this job says so
+# rather than reporting a green deploy.
+#
+# Not a required check, deliberately. A pull request must not be gated on a live deployment:
+# the app can be redeploying, or asleep, for reasons that have nothing to do with the diff.
+name: Live smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Base URL to smoke. Defaults to the app's domain."
+        required: false
+        type: string
+      tag:
+        description: "Expected version, e.g. sha-520b083. Defaults to what apps.yaml pins."
+        required: false
+        type: string
+  # So that a change to this check, or to the script it drives, is exercised by the change
+  # itself rather than at the next deploy. These are `GET`s against a health endpoint, which
+  # is why running them off the default branch costs nothing.
+  push:
+    paths:
+      - .github/workflows/live-smoke.yml
+      - scripts/smoke.sh
+      - scripts/pinned_tag.py
+
+# Nothing here reads or writes the repository through the API: the app's domain and
+# `apps.yaml` are both public. A job with no token cannot be talked into using one.
+permissions: {}
+
+concurrency:
+  group: live-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: procure-to-pay
+  DEFAULT_URL: https://app18.breakthruventures.ai
+  APPS_YAML: https://raw.githubusercontent.com/BreakthruDevelopment/30-apps-infra/main/apps.yaml
+
+jobs:
+  live:
+    name: Live smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve the URL and the expected tag
+        env:
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          url="${INPUT_URL:-$DEFAULT_URL}"
+          # A dispatch input is validated, not trusted: it reaches `$GITHUB_ENV`, where a
+          # newline would write an environment line of someone else's choosing for every
+          # later step. Shape, not just characters -- https and a bare host, no path, no
+          # query, so this check cannot be repurposed into a fetcher for somewhere else.
+          if ! printf '%s' "$url" | grep -Eq '^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; then
+            echo "::error::url '$url' is not an https host with no path"
+            exit 1
+          fi
+
+          if [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+            source="the dispatch input"
+          else
+            # Anonymous: a public raw URL, no credential of any kind.
+            if ! yaml=$(curl -fsS --max-time 30 "$APPS_YAML"); then
+              echo "::error::could not read apps.yaml from $APPS_YAML"
+              exit 1
+            fi
+            if ! tag=$(printf '%s' "$yaml" | python3 scripts/pinned_tag.py "$APP_NAME"); then
+              echo "::error::apps.yaml does not pin one usable tag for $APP_NAME (see above)"
+              exit 1
+            fi
+            source="apps.yaml"
+          fi
+          case "$tag" in
+            "" | *[!A-Za-z0-9._-]*)
+              echo "::error::tag '$tag' is not a plain tag: [A-Za-z0-9._-] only"
+              exit 1
+              ;;
+          esac
+
+          echo "URL=$url" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "smoking $url, expecting version $tag (from $source)"
+
+      - name: The app answers at all
+        # Before the negative control, so that the control cannot pass merely because the app
+        # is unreachable. This step is also where "the app is down" gets its own plain error,
+        # instead of arriving as a confusing version mismatch.
+        run: |
+          set -euo pipefail
+          if ! body=$(curl -fsS --max-time 20 "$URL/health" 2>/tmp/health.err); then
+            echo "::error::$URL/health is unreachable, so nothing below can be concluded"
+            sed -e 's/^/    /' /tmp/health.err >&2 || true
+            exit 1
+          fi
+          printf '%s\n' "$body" | head -c 600
+          echo "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' || {
+            echo "::error::$URL/health answered, but not with status ok"
+            exit 1
+          }
+
+      - name: Negative control, so a pass means something
+        # Can this check fail? The app is up, so a build that cannot be live must be rejected.
+        # If it is accepted, the version comparison is doing nothing and every "live smoke
+        # passed" after it would be worthless -- so that is the failure, reported as one.
+        run: |
+          set -euo pipefail
+          if scripts/smoke.sh --url "$URL" --version sha-0000000 >/tmp/control.out 2>&1; then
+            echo "::error::a version that cannot be live was accepted, so this job proves nothing"
+            sed -e 's/^/    /' /tmp/control.out >&2 || true
+            exit 1
+          fi
+          echo "negative control: a wrong version is refused, as it must be"
+
+      - name: Live smoke against the pinned build
+        run: |
+          set -euo pipefail
+          scripts/smoke.sh --url "$URL" --version "$TAG"
+
+      - name: The platform's health path answers too
+        # `/api/health` is what the platform health-checks; it is a separate route from
+        # `/health`, so a green `/health` says nothing about it.
+        run: |
+          set -euo pipefail
+          if ! body=$(curl -fsS --max-time 20 "$URL/api/health" 2>/tmp/api.err); then
+            echo "::error::$URL/api/health is unreachable; the platform health-checks that path"
+            sed -e 's/^/    /' /tmp/api.err >&2 || true
+            exit 1
+          fi
+          echo "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' || {
+            echo "::error::$URL/api/health answered, but not with status ok: $body"
+            exit 1
+          }
+          echo "ok - /api/health reports status ok"
+
+      - name: Summary
+        run: |
+          echo "### Live smoke of \`$URL\` OK -- version \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"

@@ -168,6 +168,50 @@ jobs:
           }
           echo "ok - /api/health reports status ok"
 
+      - name: The app serves the app, not just a health body
+        # The failure this exists for is the most instructive event in app 18's history.
+        # PR #20 shipped a `lambda` stage whose handler answered **every path** with the health
+        # JSON and served none of the app. It was green in CI, carried two clean Codex reviews,
+        # and **would have passed a live smoke**, because a live smoke that reads only `/health`
+        # cannot tell a working app from one that is health-check-shaped all the way down.
+        # #23 replaced it with `p2p serve`: `/health` and `/api/health` give the health body,
+        # `/` a ready page, and every other path a 404. Those last two are what distinguish the
+        # two shapes, so the smoke asserts them rather than trusting the routing.
+        run: |
+          set -euo pipefail
+
+          # `/` must be the ready page -- a 200 that is NOT the health body. Matching on the
+          # health body's own keys is the point: a handler answering health everywhere passes
+          # any check that only asks for a 200 here.
+          if ! root=$(curl -fsS --max-time 20 "$URL/" 2>/tmp/root.err); then
+            echo "::error::$URL/ is unreachable; it should serve the ready page"
+            sed -e 's/^/    /' /tmp/root.err >&2 || true
+            exit 1
+          fi
+          if printf '%s' "$root" | grep -Eq '"replay"[[:space:]]*:[[:space:]]*"(ok|failed)"'; then
+            echo "::error::$URL/ answered the health body, not a ready page."
+            echo "::error::That is the PR #20 shape: health on every path, the app on none."
+            printf '%s' "$root" | head -c 400 >&2
+            exit 1
+          fi
+          echo "ok - / serves a ready page, not the health body"
+
+          # And an unknown path must 404. `-o /dev/null -w` rather than `-f`, because the
+          # status code is the assertion here and `curl -f` would hide it as exit 22.
+          code=$(curl -sS -o /tmp/unknown.body -w '%{http_code}' --max-time 20 \
+            "$URL/not-a-route-$GITHUB_RUN_ID") || {
+            echo "::error::$URL/not-a-route-... could not be requested at all"
+            exit 1
+          }
+          if [ "$code" != "404" ]; then
+            echo "::error::an unknown path answered HTTP $code, expected 404."
+            echo "::error::A non-404 here means the app serves something it should not;"
+            echo "::error::200 in particular is the PR #20 shape."
+            head -c 400 /tmp/unknown.body >&2 || true
+            exit 1
+          fi
+          echo "ok - an unknown path is a 404"
+
       - name: Summary
         run: |
           echo "### Live smoke of \`$URL\` OK -- version \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"

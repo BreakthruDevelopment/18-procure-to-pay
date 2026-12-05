@@ -2,7 +2,7 @@
 
 > Accounts payable keys supplier invoices in by hand, matches them against a purchase order and a goods receipt, and argues with suppliers about the differences. This app is the first agent workflow on top of that back office: extract, match, stage, approve, and a supplier disputes desk.
 
-**Deployed** (live smoke pending): https://app18.breakthruventures.ai — `GET /health`, served on `/api/health` too, which is the path the platform health-checks · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
+**Deployed and live-smoked** (2026-12-05): https://app18.breakthruventures.ai — `GET /health`, served on `/api/health` too, which is the path the platform health-checks · **Runs on:** AWS (Lambda, us-east-2) · **Imports:** [app 17](https://github.com/BreakthruDevelopment/17-agent-container), pinned by tag · **Imported by:** app 19, through the MCP gateway contract below · Part of [30 apps in 30 days](https://github.com/BreakthruDevelopment/ai-dev-os).
 
 There is no web UI. The demo is the command line. The deployment serves a health check on `/health` and `/api/health`, and a one-paragraph ready page at `/`; every other path is a 404.
 
@@ -149,7 +149,19 @@ After a deploy, this asserts that the expected build answered, rather than that 
 scripts/smoke.sh --url https://app18.breakthruventures.ai --version sha-520b083
 ```
 
-**That live smoke has not been run yet.** The sessions that built this app reach the internet through an egress proxy that refuses `app18.breakthruventures.ai`, so the deploy is verified as far as the published image and the `apps.yaml` entry, and no further. Until someone runs the command above from a network that can reach the host, treat the URL as deployed but unconfirmed.
+**That live smoke has now run, and passed** — 2026-12-05, from a GitHub runner
+([run 47490278715](https://github.com/BreakthruDevelopment/18-procure-to-pay/actions/runs/47490278715)):
+`/health` answered `{"status":"ok","version":"sha-520b083","replay":"ok"}`, so the build that answered is the one
+`apps.yaml` pins; `/api/health` answered too; `/` served the ready page rather than the health body; and an unknown
+path was a 404. A negative control ran first and confirmed the version comparison can fail, so the match is
+evidence rather than a tautology.
+
+It had to run there because no agent session can reach the host: every session's egress proxy refuses
+`app18.breakthruventures.ai` with `403 (no rule or network setting allows this host)`, and a refused `CONNECT` is
+reported as `000` — indistinguishable from a dead app. The workflow that runs it from a runner is still open for
+review in [#29](https://github.com/BreakthruDevelopment/18-procure-to-pay/pull/29), so until that merges this check
+is not yet repeated automatically after each deploy: re-run the command above from a network that can reach the
+host when the pinned tag changes.
 
 ## Develop
 

@@ -5,8 +5,8 @@ description = "Procure-to-pay: a simulated ERP, an MCP gateway and a staged-appr
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # App 17 (the agent container) is pinned by git TAG, never a branch or a bare commit. v0.1.0 is an annotated tag
-    # on 9955f1f. A slice that needs something later than this tag stops and comments on its issue.
+    # App 17 (the agent container) is pinned by git TAG, never a branch or a bare commit. v0.1.1 is an annotated tag
+    # on 8b3d030. A slice that needs something later than this tag stops and comments on its issue.
     "agent-container",
     # Declared directly because this repo imports it (tool input models, and the pydantic output
     # schemas the AI slices add), not only through app 17. An undeclared transitive import is a
@@ -19,7 +19,7 @@ p2p = "p2p.cli:main"
 p2p-erp = "p2p.mcp.server:main"
 
 [tool.uv.sources]
-agent-container = { git = "https://github.com/BreakthruDevelopment/17-agent-container", tag = "v0.1.0" }
+agent-container = { git = "https://github.com/BreakthruDevelopment/17-agent-container", tag = "v0.1.1" }
 
 [dependency-groups]
 dev = [

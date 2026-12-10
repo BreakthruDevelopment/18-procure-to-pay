@@ -5,7 +5,7 @@ requires-python = "==3.12.*"
 [[package]]
 name = "agent-container"
 version = "0.1.0"
-source = { git = "https://github.com/BreakthruDevelopment/17-agent-container?tag=v0.1.0#9955f1f3ca06899973e41602277362dc336bb1ae" }
+source = { git = "https://github.com/BreakthruDevelopment/17-agent-container?tag=v0.1.1#8b3d030fadc5599077d04078945b6f8d036c5731" }
 dependencies = [
     { name = "boto3" },
     { name = "pydantic" },
@@ -196,7 +196,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-container", git = "https://github.com/BreakthruDevelopment/17-agent-container?tag=v0.1.0" },
+    { name = "agent-container", git = "https://github.com/BreakthruDevelopment/17-agent-container?tag=v0.1.1" },
     { name = "pydantic", specifier = ">=2.9" },
 ]
 

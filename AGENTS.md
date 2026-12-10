@@ -30,7 +30,7 @@ The BreakthruDevelopment org holds other, unrelated applications.
   `pyproject.toml` and relocks (`uv lock`, which CI enforces by running `uv sync --locked`) and says so on
   its PR. `--frozen` would NOT enforce it: it installs from the lock without checking it still matches
   `pyproject.toml`.
-- **App 17 (`agent-container`) is pinned by git tag** in `[tool.uv.sources]` (currently `v0.1.0`), never by branch or
+- **App 17 (`agent-container`) is pinned by git tag** in `[tool.uv.sources]` (currently `v0.1.1`), never by branch or
   bare commit. A slice that needs something the tag lacks stops and comments on its issue; it does not bump the tag
   or reimplement the contract.
 - Two things are load-bearing for the whole track and change only on a `claude` slice: the CI job name
